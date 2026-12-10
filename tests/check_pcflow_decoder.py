@@ -11,7 +11,7 @@ from diffsynth.models.wan_video_vae import count_conv3d, unpatchify
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pcflow_decoder import decode_feature_chunk, scaled_chunk, internal_decoder_loss
-from forward_precision import configure_fp32_math, forward_autocast
+from forward_precision import configure_vae_bf16
 from solar_pairs import read_clip
 
 
@@ -22,22 +22,22 @@ def main():
     args = parser.parse_args()
     torch.set_num_threads(2)
     torch.manual_seed(53)
-    configure_fp32_math()
     device = torch.device("cuda", 0)
     torch.cuda.set_device(device)
     root = Path(args.model_dir)
     pipe = WanVideoPipeline.from_pretrained(
-        torch_dtype=torch.float32, device=device,
+        torch_dtype=torch.bfloat16, device=device,
         model_configs=[ModelConfig(path=str(root/"Wan2.2_VAE.pth"))],
         tokenizer_config=ModelConfig(path=str(root/"google/umt5-xxl")), redirect_common_files=False,
     )
     pipe.freeze_except([])
     pipe.vae.eval()
+    configure_vae_bf16(pipe.vae)
     frames, _ = read_clip(args.video,
                           17, (1344,768), 24, require_native_size=True)
-    with torch.no_grad(), forward_autocast(device):
-        video=pipe.preprocess_video(frames, torch_dtype=torch.float32, device=device)
-        latent=pipe.vae.encode([video[0]],device=device,tiled=False).float()
+    with torch.no_grad():
+        video=pipe.preprocess_video(frames, device=device)
+        latent=pipe.vae.encode([video[0]],device=device,tiled=False)
     vae=pipe.vae
     decoder=vae.model.decoder
     cache=(None,)*count_conv3d(decoder)
@@ -64,8 +64,8 @@ def main():
     del cache,captured,observed,new_cache,native_cache,native
     torch.cuda.empty_cache()
     started=time.monotonic()
-    ref=(latent.float()+.03*torch.randn_like(latent.float())).requires_grad_(True)
-    pred=(latent.float()+.05*torch.randn_like(latent.float())).requires_grad_(True)
+    ref=(latent+.03*torch.randn_like(latent)).requires_grad_(True)
+    pred=(latent+.05*torch.randn_like(latent)).requires_grad_(True)
     baseline, levels, coverage=internal_decoder_loss(vae,pred,ref,14,
                                                     start=1,end=5,checkpoint_chunks=False)
     baseline.backward()

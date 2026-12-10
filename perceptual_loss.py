@@ -82,13 +82,12 @@ class RGBPerceptualLoss(nn.Module):
             raise ValueError("LPIPS requires nonempty RGB images of at least 64x64")
         # Frozen feature weights still allow derivatives with respect to RGB.
         # Do not detach predictions or use no_grad around this calculation.
-        with torch.autocast(device_type=prediction.device.type, enabled=False):
-            prediction, target = prediction.float(), target.detach().float()
-            perceptual = prediction.new_zeros(())
-            for pred, gt in zip(prediction.split(self.chunk_size), target.split(self.chunk_size)):
-                perceptual = perceptual + self.metric(pred, gt).sum()
-            perceptual = perceptual / prediction.shape[0]
-            spatial = gradient_loss(prediction, target)
+        target = target.detach()
+        perceptual = prediction.new_zeros(())
+        for pred, gt in zip(prediction.split(self.chunk_size), target.split(self.chunk_size)):
+            perceptual = perceptual + self.metric(pred, gt).sum()
+        perceptual = perceptual / prediction.shape[0]
+        spatial = gradient_loss(prediction, target)
         return perceptual, spatial
 
 

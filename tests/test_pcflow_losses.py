@@ -94,6 +94,20 @@ class PCFlowLossTests(unittest.TestCase):
         observed.backward()
         self.assertEqual(p.grad[0, 0, 0].item(), 0)
 
+    def test_pcflow_conditioning_losses_and_gradients_keep_bf16(self):
+        source = torch.randn(1, 2, 3, 4, 4, dtype=torch.bfloat16)
+        target = torch.randn_like(source)
+        velocity = torch.randn_like(source, requires_grad=True)
+        state = path_state(source, target, 0.8)
+        student, teacher, _ = consistency_endpoints(source, target, state, velocity, velocity.detach(), 0.8)
+        latent = masked_latent_mse(student, teacher, 9, [8])
+        features = feature_frame_error(student, teacher).mean()
+        for value in (state, student, teacher, latent, features):
+            self.assertEqual(value.dtype, torch.bfloat16)
+        (latent + features).backward()
+        self.assertEqual(velocity.grad.dtype, torch.bfloat16)
+        self.assertTrue(torch.isfinite(velocity.grad).all())
+
     def test_normalization_matches_author_per_frame(self):
         x = torch.randn(2, 3, 4, 5, 6)
         flat = x.permute(0, 2, 1, 3, 4).flatten(0, 1)

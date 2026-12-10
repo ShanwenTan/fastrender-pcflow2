@@ -22,11 +22,11 @@
 
 ## 显存与参数更新
 
-BF16 用于 DiT、冻结文本编码器和无梯度 VAE 的前向。DiT 参数、FSDP 通信、反向、梯度、损失、AdamW 和 EMA 使用 FP32。DiT 反向以原输入和 FP32 权重重算，使用 BF16 前向结果计算损失。TF32 关闭。Internal LCPL 的可微 VAE decoder 全程使用 FP32。
+DiT、冻结文本编码器、VAE（含 Internal LCPL decoder）、前向与反向、FSDP 梯度归约、损失、AdamW 一二阶矩和 EMA 权重均使用 BF16。AdamW 对二阶矩、权重和 EMA 的小幅增量采用 BF16 随机舍入。PyTorch 内核的内部累加精度由算子决定。
 
-每个 DiT block 使用 activation checkpointing。原始分辨率下每卡逐条反向，4 条样本共享该卡本次更新的训练 progress。各条损失按样本数加权，仍每卡 4 条更新一次。CUDA DiT attention 使用融合 SDPA，FP32 路径需要 PyTorch memory-efficient SDPA。Internal LCPL 在最多 5 个连续 latent 时间位置上取特征，前缀用于建立因果缓存。全局梯度裁剪阈值为 1.0。
+每个 DiT block 使用 BF16 activation checkpointing。原始分辨率下每卡逐条反向，4 条样本共享该卡本次更新的训练 progress。各条损失按样本数加权，仍每卡 4 条更新一次。CUDA DiT 前向和反向的 SDPA 优先使用 PyTorch 内置 FlashAttention，条件不满足时回退到 memory-efficient SDPA。Internal LCPL 在最多 5 个连续 latent 时间位置上取特征，前缀用于建立因果缓存。全局梯度裁剪阈值为 1.0。
 
-配置的显存检查上限为每卡 75 GiB。全分辨率和 FP32 反向会增加显存与耗时，两阶段均需在实际八卡环境预检。按 50 亿参数估算，一份完整 checkpoint 约 93 GiB，保留两个阶段并同时写入下一份 checkpoint 时预留约 280 GiB。
+配置的显存检查上限为每卡 75 GiB，两阶段均需在实际八卡环境预检。按 50 亿参数估算，一份完整 BF16 checkpoint 约 47 GiB，保留两个阶段并同时写入下一份 checkpoint 时预留约 140 GiB。
 
 ## 数据与环境
 
@@ -109,7 +109,7 @@ bash scripts/train_pcflow_curriculum.sh train
 
 默认输出为 `output/fastrender-pcflow2/{short,full}/`。每 100 次更新保存实况 DiT、EMA DiT 和各 rank 的训练状态，然后用 EMA 权重验证。第二阶段从第一阶段的实况 DiT 初始化，建立本阶段的 AdamW 和 EMA。第一阶段最终 checkpoint 和历史验证视频会保留。
 
-中断后可在对应阶段的 `train` 命令后追加 `--resume`。同配置和卡数下可恢复 AdamW、EMA、随机状态和预热步数。若从旧版仅有 DiT 的 checkpoint 继续，日志会标明优化器和随机状态重新初始化。
+中断后可在对应阶段的 `train` 命令后追加 `--resume`。同配置和卡数下可恢复 AdamW、EMA、随机状态和预热步数。上一版的 FP32 权重、AdamW 状态和 EMA 会在加载时转换为 BF16。若从仅有 DiT 的 checkpoint 继续，日志会标明优化器和随机状态重新初始化。
 
 可选的单卡 decoder 特征一致性与反向检查需要自己准备模型和至少 17 帧、24 FPS 的视频：
 
@@ -134,7 +134,7 @@ python train_large.py --config configs/train_magpie_large_pcflow_b32.json render
 - `train_large.py`、`large_dit.py`：完整 DiT 的 FSDP2 训练与 checkpoint。
 - `curriculum_bridge.py`：第一阶段原版 Large、第二阶段 PCFlow 的分派。
 - `pcflow_bridge.py`、`pcflow_losses.py`、`pcflow_decoder.py`：PCFlow 目标与 Internal LCPL。
-- `forward_precision.py` 管理 BF16 前向和 FP32 重算。`fp32_adamw.py` 和 `training_microbatch.py` 管理参数更新与前向分组。
+- `forward_precision.py` 配置 BF16 旋转位置编码和融合注意力。`bf16_adamw.py` 和 `training_microbatch.py` 管理参数更新与前向分组。
 - `solar_pairs.py`、`prompt_rewrite.py`、`validation.py`：数据、文本与可选验证。
 
 训练目标参考 [PCFlow 论文](https://arxiv.org/abs/2608.10544v1) 与 [官方实现](https://github.com/aiimaginglab/PCFlow)，参考 commit 为 `2028210a4252a088891744e35a6e47778c1d7266`。本项目将其损失适配到 Wan 视频模型，并保留原版 Large 的第一阶段、外层 `(1-p)` 权重和 K=1 设置，不是论文图像训练流程的完整复现。

@@ -70,11 +70,11 @@ def segment_end(progress, segments):
 
 
 def path_state(source, target, progress, sigma_min=1e-5):
-    return progress * target.float() + (1 - (1 - sigma_min) * progress) * source.float()
+    return progress * target + (1 - (1 - sigma_min) * progress) * source
 
 
 def fixed_anchor(value, reference):
-    return torch.cat((reference.float(), value[:, :, 1:]), dim=2)
+    return torch.cat((reference, value[:, :, 1:]), dim=2)
 
 
 def consistency_endpoints(source, target, state, velocity, next_velocity, progress,
@@ -86,9 +86,9 @@ def consistency_endpoints(source, target, state, velocity, next_velocity, progre
     """
     end = segment_end(progress, segments)
     following = progress + delta_progress
-    student = state.float() + (end - progress) * velocity.float()
+    student = state + (end - progress) * velocity
     if following < end:
-        teacher = path_state(source, target, following, sigma_min) + (end - following) * next_velocity.detach().float()
+        teacher = path_state(source, target, following, sigma_min) + (end - following) * next_velocity.detach()
     else:
         teacher = path_state(source, target, end, sigma_min)
     if reference is not None:
@@ -106,7 +106,7 @@ def masked_latent_mse(prediction, target, model_frames, frame_counts):
         raise ValueError("Wan temporal latent length does not match model_frames")
     if any(not 0 <= model_frames - n <= 3 for n in frame_counts):
         raise ValueError("Expected 0 to 3 padding frames")
-    squared = (prediction.float()[:, :, 1:] - target.detach().float()[:, :, 1:]).square()
+    squared = (prediction[:, :, 1:] - target.detach()[:, :, 1:]).square()
     full, last = squared[:, :, :-1], squared[:, :, -1:]
     weight = squared.new_tensor([(4 - (model_frames - n)) / 4 for n in frame_counts])
     numerator = full.sum((1, 2, 3, 4)) + weight * last.sum((1, 2, 3, 4))
@@ -120,7 +120,6 @@ def normalize_feature(feature, eps=1e-10):
     Video extension of the author's NCHW implementation: do not normalize
     across time, across channels, or across different videos.
     """
-    feature = feature.float()
     variance, mean = torch.var_mean(feature, dim=(-2, -1), correction=0, keepdim=True)
     return (feature - mean) * torch.rsqrt(variance + eps)
 
@@ -131,16 +130,16 @@ def feature_frame_error(prediction, teacher):
     return (normalize_feature(prediction) - normalize_feature(teacher.detach())).square().mean((1, 3, 4))
 
 
-def temporal_feature_weights(index, feature_frames, real_frames, *, device):
+def temporal_feature_weights(index, feature_frames, real_frames, *, device, dtype=torch.bfloat16):
     """Real RGB-frame coverage per feature frame; fixed anchor is excluded."""
     if index == 0:
-        return torch.zeros(feature_frames, device=device, dtype=torch.float32)
+        return torch.zeros(feature_frames, device=device, dtype=dtype)
     if feature_frames not in (1, 2, 4):
         raise ValueError("Unexpected Wan decoder temporal scale")
     width = 4 // feature_frames
     start = 4 * index - 3
     return torch.tensor([max(0, min(width, real_frames - (start + j * width)))
-                         for j in range(feature_frames)], device=device, dtype=torch.float32)
+                         for j in range(feature_frames)], device=device, dtype=dtype)
 
 
 def choose_feature_window(latent_frames, window_size, *, generator=None):

@@ -6,7 +6,6 @@ import random
 
 import torch
 
-from forward_precision import forward_autocast
 from large_dit import LargeBridge
 from pcflow_decoder import internal_decoder_loss
 from pcflow_losses import (
@@ -38,7 +37,7 @@ class PCFlowBridge(LargeBridge):
         native_time = self.bridge_start_time * (1 - progress)
         native_velocity = self.predict_velocity(inputs, inputs.new_tensor([1000 * native_time]), context, use_checkpoint)
         # Wan predicts velocity in REVERSED diffusion time; PCFlow predicts dz/dp.
-        velocity = -self.bridge_start_time * native_velocity.float()
+        velocity = -self.bridge_start_time * native_velocity
         return torch.cat((torch.zeros_like(velocity[:, :, :1]), velocity[:, :, 1:]), dim=2)
 
     def forward(self, pairs, progress=None, checkpoint=True, *, return_progress=False):
@@ -56,10 +55,9 @@ class PCFlowBridge(LargeBridge):
             [format_proxy_prompt(pair["prompt"], pair.get("proxy_type")) for pair in pairs],
             model_frames=self.model_frames,
         )
-        target = self.encode_batch((pair["target"] for pair in pairs), model_frames=self.model_frames).float()
+        target = self.encode_batch((pair["target"] for pair in pairs), model_frames=self.model_frames)
         if source.shape != target.shape or reference.shape != target[:, :, :1].shape:
             raise ValueError("Source/target/reference latent shape mismatch")
-        source = source.float()
         sigma_min = opts.get("sigma_min", 1e-5)
         state = fixed_anchor(path_state(source, target, progress, sigma_min), reference)
         velocity = self.progress_velocity(state, progress, reference, context, checkpoint)
@@ -119,10 +117,9 @@ class PCFlowBridge(LargeBridge):
         source, anchor, context = self.conditions(
             [proxy], [reference], [format_proxy_prompt(prompt, proxy_type)], model_frames=frames,
         )
-        state = fixed_anchor(source.float(), anchor)
+        state = fixed_anchor(source, anchor)
         for index in range(steps):
             velocity = self.progress_velocity(state, index / steps, anchor, context, False)
             state = fixed_anchor(state + velocity / steps, anchor)
-        with forward_autocast(self.pipe.device):
-            rgb = self.pipe.vae.decode(state, device=self.pipe.device, tiled=False).float()
+        rgb = self.pipe.vae.decode(state, device=self.pipe.device, tiled=False)
         return self.pipe.vae_output_to_video(rgb[:, :, :len(proxy)])

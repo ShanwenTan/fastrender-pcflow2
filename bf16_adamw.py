@@ -1,4 +1,4 @@
-"""FP32 AdamW and EMA on the local FSDP2 parameter shards."""
+"""BF16 AdamW and EMA on the local FSDP2 parameter shards."""
 
 from contextlib import contextmanager
 import math
@@ -12,7 +12,24 @@ def local_tensor(tensor):
     return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
 
-class FP32AdamW(torch.optim.Optimizer):
+def stochastic_add_(target, increment):
+    """Round an addition to adjacent BF16 values using its rounding residual."""
+    rounded = target + increment
+    # FastTwoSum recovers the residual in BF16 itself with the larger addend first.
+    residual = torch.where(
+        target.abs() >= increment.abs(),
+        increment - (rounded - target),
+        target - (rounded - increment),
+    )
+    positive_inf = target.new_full((), float("inf"))
+    adjacent = torch.nextafter(rounded, torch.where(residual > 0, positive_inf, -positive_inf))
+    probability = (residual / (adjacent - rounded)).nan_to_num_(nan=0).clamp_(0, 1)
+    threshold = probability.mul_(1 << 16).to(torch.int32)
+    draw = torch.randint(1 << 16, target.shape, device=target.device, dtype=torch.int32)
+    target.copy_(torch.where(draw < threshold, adjacent, rounded))
+
+
+class BF16AdamW(torch.optim.Optimizer):
     def __init__(self, params, *, lr, weight_decay, ema_decay, betas=(0.9, 0.999),
                  eps=1e-8, chunk_size=1 << 20):
         super().__init__(params, dict(lr=lr, weight_decay=weight_decay, betas=betas, eps=eps))
@@ -35,9 +52,9 @@ class FP32AdamW(torch.optim.Optimizer):
             restored = {"step": state["step"]}
             for name in names:
                 tensor = state[name]
-                if tensor.shape != shard.shape or tensor.dtype != torch.float32:
-                    raise ValueError(f"Checkpoint AdamW shard is not matching FP32: {name}")
-                restored[name] = tensor.to(shard.device)
+                if tensor.shape != shard.shape or tensor.dtype not in (torch.bfloat16, torch.float32):
+                    raise ValueError(f"Checkpoint AdamW shard has an incompatible shape or dtype: {name}")
+                restored[name] = tensor.to(device=shard.device, dtype=shard.dtype)
             self.state[param] = restored
 
     @contextmanager
@@ -64,8 +81,8 @@ class FP32AdamW(torch.optim.Optimizer):
             for param in group["params"]:
                 if param.grad is None:
                     continue
-                if param.dtype != torch.float32 or param.grad.dtype != torch.float32:
-                    raise TypeError("FP32AdamW requires FP32 parameters and gradients")
+                if param.dtype != torch.bfloat16 or param.grad.dtype != torch.bfloat16:
+                    raise TypeError("BF16AdamW requires BF16 parameters and gradients")
                 weights = local_tensor(param)
                 gradient = local_tensor(param.grad)
                 state = self.state[param]
@@ -77,17 +94,21 @@ class FP32AdamW(torch.optim.Optimizer):
                 step = state["step"]
                 step_size = group["lr"] / (1.0 - beta1 ** step)
                 scale = math.sqrt(1.0 - beta2 ** step)
-                decay = 1.0 - group["lr"] * group["weight_decay"]
+                decay_update = -group["lr"] * group["weight_decay"]
 
                 tensors = (weights, gradient, state["exp_avg"], state["exp_avg_sq"])
                 pieces = [tensor.view(-1).split(self.chunk_size) for tensor in tensors]
                 for weight, grad, first, second in zip(*pieces, strict=True):
                     first.lerp_(grad, 1.0 - beta1)
-                    second.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
+                    # beta2 and the per-step weight decay are smaller than a
+                    # BF16 ULP when applied directly to a value near one.
+                    stochastic_add_(second, (grad.square() - second).mul_(1.0 - beta2))
                     denom = second.sqrt().div_(scale).add_(group["eps"])
-                    weight.mul_(decay).addcdiv_(first, denom, value=-step_size)
+                    update = weight.mul(decay_update).addcdiv_(first, denom, value=-step_size)
+                    stochastic_add_(weight, update)
                 if "ema" in state:
-                    state["ema"].lerp_(weights, 1.0 - self.ema_decay)
+                    for average, weight in zip(state["ema"].view(-1).split(self.chunk_size), pieces[0], strict=True):
+                        stochastic_add_(average, (weight - average).mul_(1.0 - self.ema_decay))
                 else:
                     state["ema"] = weights.clone()
 
@@ -96,8 +117,9 @@ class FP32AdamW(torch.optim.Optimizer):
 def clip_sharded_grad_norm_(parameters, max_norm, device):
     """Compute one global norm over a one-dimensional mesh of disjoint shards."""
     gradients = [local_tensor(p.grad) for p in parameters if p.grad is not None]
-    local_norms = [torch.linalg.vector_norm(g, dtype=torch.float32) for g in gradients if g.numel()]
-    norm_sq = torch.stack(local_norms).square().sum() if local_norms else torch.zeros((), device=device)
+    local_norms = [torch.linalg.vector_norm(g) for g in gradients if g.numel()]
+    norm_sq = (torch.stack(local_norms).square().sum() if local_norms
+               else torch.zeros((), device=device, dtype=torch.bfloat16))
     dist.all_reduce(norm_sq)
     norm = norm_sq.sqrt_()
     if not torch.isfinite(norm).item():

@@ -18,8 +18,7 @@ def backward_training_batch(model, pairs, accelerator, *, loss_micro_batch_size)
     for start in range(0, len(pairs), loss_micro_batch_size):
         part = pairs[start:start + loss_micro_batch_size]
         fraction = len(part) / len(pairs)
-        # The model limits BF16 to forward operators. Loss and the weighted
-        # backward use FP32 and all splits share the same progress.
+        # All BF16 loss splits share the same progress.
         if sampler is None:
             loss, progress = model(part, return_progress=True)
         else:
@@ -34,7 +33,7 @@ def backward_training_batch(model, pairs, accelerator, *, loss_micro_batch_size)
         records.append((loss.detach(), progress, len(part), sum(len(pair["target"]) for pair in part)))
         already_weighted = getattr(model, "loss_components_progress_weighted", False)
         for key, value in model.loss_components.items():
-            value = value.detach().float() * fraction
+            value = value.detach() * fraction
             if not already_weighted:
                 value = value * (1 - progress)
             component_sums[key] = component_sums.get(key, 0) + value

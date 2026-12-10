@@ -11,44 +11,46 @@ import torch
 
 def collect_step_metrics(accelerator, batches, grad_norm):
     losses, progress, counts, frame_counts = zip(*batches)
-    losses = torch.stack(losses).float()
-    counts = losses.new_tensor(counts)
-    at_source = losses.new_tensor(progress) == 0
-    weighted_loss = losses * counts
+    losses = torch.stack(losses)
+    at_source = [p == 0 for p in progress]
+    at_source_mask = torch.tensor(at_source, device=losses.device, dtype=torch.bool)
+    weighted_loss = losses * losses.new_tensor(counts)
     scalars = torch.stack((
         weighted_loss.sum(),
-        torch.where(at_source, weighted_loss, 0.0).sum(),
-        torch.where(at_source, 0.0, weighted_loss).sum(),
-        counts.sum(),
-        torch.where(at_source, counts, 0.0).sum(),
-        losses.new_tensor(sum(frame_counts)),
+        torch.where(at_source_mask, weighted_loss, 0.0).sum(),
+        torch.where(at_source_mask, 0.0, weighted_loss).sum(),
         torch.as_tensor(grad_norm, device=losses.device, dtype=losses.dtype).detach(),
     ))
+    counters = [sum(counts), sum(n for n, source in zip(counts, at_source, strict=True) if source), sum(frame_counts)]
     if accelerator.device.type == "cuda":
-        gib = 1024 ** 3
-        memory = losses.new_tensor((
-            torch.cuda.memory_allocated(accelerator.device) / gib,
-            torch.cuda.memory_reserved(accelerator.device) / gib,
+        counters.extend((
+            torch.cuda.memory_allocated(accelerator.device),
+            torch.cuda.memory_reserved(accelerator.device),
         ))
-        scalars = torch.cat((scalars, memory))
 
-    # One collective per optimizer step, including any accumulated micro-batches.
-    ranks = accelerator.gather(scalars.unsqueeze(0)).cpu()
-    total, source, interior, samples, source_samples, frames = ranks[:, :6].sum(dim=0).tolist()
+    ranks, rank_counts = accelerator.gather((
+        scalars.unsqueeze(0), torch.tensor([counters], device=losses.device, dtype=torch.int64),
+    ))
+    ranks, rank_counts = ranks.cpu(), rank_counts.cpu()
+    total, source, interior = (sum(values) for values in ranks[:, :3].T.tolist())
+    samples, source_samples, frames = rank_counts[:, :3].sum(dim=0).tolist()
     interior_samples = samples - source_samples
     metrics = {
         "bridge_loss": total / samples,
         "bridge_source_fraction": source_samples / samples,
-        "grad_norm": float(ranks[:, 6].max()),
-        "samples": int(samples),
-        "frames": int(frames),
+        "grad_norm": float(ranks[:, 3].max()),
+        "samples": samples,
+        "frames": frames,
     }
     if source_samples:
         metrics["bridge_source_loss"] = source / source_samples
     if interior_samples:
         metrics["bridge_interior_loss"] = interior / interior_samples
     if accelerator.device.type == "cuda":
-        metrics["gpu_allocated_max_gib"], metrics["gpu_reserved_max_gib"] = ranks[:, 7:].max(dim=0).values.tolist()
+        gib = 1024 ** 3
+        metrics["gpu_allocated_max_gib"], metrics["gpu_reserved_max_gib"] = (
+            value / gib for value in rank_counts[:, 3:].max(dim=0).values.tolist()
+        )
     return metrics
 
 

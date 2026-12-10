@@ -90,7 +90,7 @@ def internal_decoder_loss(vae, prediction, teacher, real_frames, *, start, end,
             _, teacher_cache = decode_feature_chunk(vae, teacher[:, :, index:index+1], teacher_cache, first_chunk=index == 0)
     if end <= active_start:
         raise ValueError("Window contains no trainable video frame")
-    sums = prediction.new_zeros(len(FEATURE_KEYS), dtype=torch.float32)
+    sums = prediction.new_zeros(len(FEATURE_KEYS))
     coverage = 0
     for index in range(active_start, end):
         # Bind index: backward recomputation happens after this loop advances.
@@ -100,7 +100,9 @@ def internal_decoder_loss(vae, prediction, teacher, real_frames, *, start, end,
             outputs, next_pred = decode_feature_chunk(vae, pred, caches[:cache_count], first_chunk=False)
             errors = []
             for student_feature, teacher_feature in zip(outputs, targets, strict=True):
-                temporal = temporal_feature_weights(index, student_feature.shape[2], real_frames, device=pred.device)
+                temporal = temporal_feature_weights(
+                    index, student_feature.shape[2], real_frames, device=pred.device, dtype=student_feature.dtype,
+                )
                 errors.append((feature_frame_error(student_feature, teacher_feature) * temporal[None]).sum())
             return (torch.stack(errors), *next_pred, *next_ref)
 

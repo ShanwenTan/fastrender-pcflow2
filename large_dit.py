@@ -12,7 +12,6 @@ from torch.utils.checkpoint import checkpoint
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
-from forward_precision import denoiser_forward
 from perceptual_decode import decode_for_loss
 from perceptual_loss import DEFAULT_CACHE, RGBPerceptualLoss, select_frames, validate_pixel_config
 from train_bridge import ProxyBridge
@@ -50,15 +49,15 @@ class LargeBridge(ProxyBridge):
                 net=pixel.get("lpips_net", "vgg"),
                 cache_dir=pixel.get("cache_dir", DEFAULT_CACHE),
                 chunk_size=pixel.get("lpips_chunk_size", 1),
-            ).to(device)
+            ).to(device=device, dtype=torch.bfloat16)
         dit = self.pipe.dit
         self.pipe.dit = None
         self.denoiser = WanDenoiser(dit, self.pipe.model_fn)
         if mesh is not None:
             dit.requires_grad_(True)
-            if any(p.dtype != torch.float32 for p in dit.parameters()):
-                raise TypeError("Expected FP32 Wan DiT parameters for sharding and backward")
-            policy = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
+            if any(p.dtype != torch.bfloat16 for p in dit.parameters()):
+                raise TypeError("Expected BF16 Wan DiT parameters for sharding and backward")
+            policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16)
             for index, block in enumerate(dit.blocks):
                 block = checkpoint_wrapper(block)
                 dit.blocks[index] = fully_shard(block, mesh=mesh, mp_policy=policy, reshard_after_forward=True)
@@ -87,7 +86,7 @@ class LargeBridge(ProxyBridge):
             )
             frames = [pair["target"][i] for i in indices.tolist()]
             gt = self.pipe.preprocess_video(
-                frames, torch_dtype=torch.float32, device=self.pipe.device,
+                frames, device=self.pipe.device,
             )
             gt = gt.permute(0, 2, 1, 3, 4).flatten(0, 1).detach()
             # Recompute each video's decoder and LPIPS graph during backward.
@@ -107,7 +106,7 @@ class LargeBridge(ProxyBridge):
         return latent + weighted
 
     def predict_velocity(self, inputs, timestep, context, checkpoint):
-        return denoiser_forward(self.denoiser, inputs, timestep, context)
+        return self.denoiser(inputs, timestep, context)
 
 
 def configure_memory_budget(device, limit_gib):
@@ -123,12 +122,12 @@ def check_memory_budget(device, limit_gib):
     reserved = torch.cuda.memory_reserved(device)
     outside_allocator = max(0, total - free - reserved)
     measurements = torch.tensor([
-        torch.cuda.max_memory_allocated(device) / GIB,
-        torch.cuda.max_memory_reserved(device) / GIB,
-        (torch.cuda.max_memory_reserved(device) + outside_allocator) / GIB,
-    ], device=device, dtype=torch.float32)
+        torch.cuda.max_memory_allocated(device),
+        torch.cuda.max_memory_reserved(device),
+        torch.cuda.max_memory_reserved(device) + outside_allocator,
+    ], device=device, dtype=torch.int64)
     dist.all_reduce(measurements, op=dist.ReduceOp.MAX)
-    allocated, max_reserved, estimated_device_used = measurements.tolist()
+    allocated, max_reserved, estimated_device_used = (value / GIB for value in measurements.tolist())
     if estimated_device_used > limit_gib:
         raise torch.OutOfMemoryError(
             f"Estimated per-GPU device use {estimated_device_used:.2f} GiB exceeded {limit_gib:.2f} GiB"

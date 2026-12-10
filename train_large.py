@@ -19,8 +19,7 @@ from diffsynth.utils.data import save_video
 from torch.distributed.device_mesh import init_device_mesh
 from torch.utils.data import DataLoader
 
-from fp32_adamw import FP32AdamW, clip_sharded_grad_norm_
-from forward_precision import configure_fp32_math
+from bf16_adamw import BF16AdamW, clip_sharded_grad_norm_
 from large_dit import check_memory_budget, configure_memory_budget, load_dit, save_dit
 from curriculum_bridge import make_bridge, validate_curriculum_config
 from proxy_types import PROXY_TYPES
@@ -169,7 +168,7 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
     if cfg.get("init_dit") and (not probe_steps or (Path(cfg["init_dit"]) / ".metadata").is_file()):
         load_dit(model, cfg["init_dit"])
     parameters = list(model.denoiser.parameters())
-    optimizer = FP32AdamW(
+    optimizer = BF16AdamW(
         parameters, lr=cfg["learning_rate"], weight_decay=cfg["weight_decay"],
         ema_decay=cfg.get("ema_decay", 0.995),
     )
@@ -227,7 +226,7 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
             )
             if loss_components:
                 values = accelerator.reduce(
-                    torch.stack(tuple(loss_components.values())).float(),
+                    torch.stack(tuple(loss_components.values())),
                     reduction="mean",
                 )
                 metrics.update(zip(loss_components, values.tolist(), strict=True))
@@ -277,7 +276,6 @@ def run_steps(cfg, accelerator, out, logger, probe_steps):
 
 
 def train(cfg, probe_steps=0):
-    configure_fp32_math()
     accelerator = Accelerator(
         mixed_precision="no",
         kwargs_handlers=[InitProcessGroupKwargs(timeout=timedelta(minutes=30))],
@@ -330,7 +328,6 @@ def main():
             cfg["_probe_progress"] = args.progress
         train(cfg, args.steps)
     else:
-        configure_fp32_math()
         size = (cfg["width"], cfg["height"])
         native = cfg.get("require_native_size", False)
         proxy_type = args.proxy_type or cfg.get("default_proxy_type")
